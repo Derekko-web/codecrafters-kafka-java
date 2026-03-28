@@ -26,10 +26,13 @@ public class Main {
   private static final short ERROR_CODE_UNKNOWN_TOPIC_ID = 100;
   private static final short ERROR_CODE_UNSUPPORTED_VERSION = 35;
 
+  private static final short API_KEY_PRODUCE = 0;
   private static final short API_KEY_FETCH = 1;
   private static final short API_KEY_API_VERSIONS = 18;
   private static final short API_KEY_DESCRIBE_TOPIC_PARTITIONS = 75;
 
+  private static final short PRODUCE_MIN_VERSION = 0;
+  private static final short PRODUCE_MAX_VERSION = 11;
   private static final short FETCH_MIN_VERSION = 0;
   private static final short FETCH_MAX_VERSION = 16;
   private static final short API_VERSIONS_MIN_VERSION = 0;
@@ -398,7 +401,8 @@ public class Main {
     DataOutputStream outputStream = new DataOutputStream(buffer);
 
     outputStream.writeShort(errorCode);
-    writeUnsignedVarInt(outputStream, 4);
+    writeUnsignedVarInt(outputStream, 5);
+    writeApiVersionEntry(outputStream, API_KEY_PRODUCE, PRODUCE_MIN_VERSION, PRODUCE_MAX_VERSION);
     writeApiVersionEntry(outputStream, API_KEY_FETCH, FETCH_MIN_VERSION, FETCH_MAX_VERSION);
     writeApiVersionEntry(outputStream, API_KEY_API_VERSIONS, API_VERSIONS_MIN_VERSION, API_VERSIONS_MAX_VERSION);
     writeApiVersionEntry(

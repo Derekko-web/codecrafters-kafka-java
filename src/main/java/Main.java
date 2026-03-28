@@ -1,4 +1,3 @@
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -25,10 +24,17 @@ public class Main {
       serverSocket.bind(new InetSocketAddress(PORT));
 
       while (true) {
-        try (Socket clientSocket = serverSocket.accept()) {
-          handleClient(clientSocket);
-        }
+        Socket clientSocket = serverSocket.accept();
+        Thread.startVirtualThread(() -> serveClient(clientSocket));
       }
+    } catch (IOException e) {
+      System.out.println("IOException: " + e.getMessage());
+    }
+  }
+
+  private static void serveClient(Socket clientSocket) {
+    try (clientSocket) {
+      handleClient(clientSocket);
     } catch (IOException e) {
       System.out.println("IOException: " + e.getMessage());
     }
@@ -53,18 +59,18 @@ public class Main {
 
   private static RequestHeader readRequestHeader(DataInputStream inputStream) throws IOException {
     int messageSize = inputStream.readInt();
-    int minimumHeaderSize = Short.BYTES + Short.BYTES + Integer.BYTES;
-    if (messageSize < minimumHeaderSize) {
+    if (messageSize < Short.BYTES + Short.BYTES + Integer.BYTES) {
       throw new IOException("Invalid message size: " + messageSize);
     }
 
-    byte[] requestMessage = new byte[messageSize];
-    inputStream.readFully(requestMessage);
-
-    DataInputStream messageInputStream = new DataInputStream(new ByteArrayInputStream(requestMessage));
-    messageInputStream.readShort();
-    short apiVersion = messageInputStream.readShort();
-    int correlationId = messageInputStream.readInt();
+    inputStream.readShort();
+    short apiVersion = inputStream.readShort();
+    int correlationId = inputStream.readInt();
+    skipNullableString(inputStream);
+    skipTaggedFields(inputStream);
+    skipCompactString(inputStream);
+    skipCompactString(inputStream);
+    skipTaggedFields(inputStream);
     return new RequestHeader(apiVersion, correlationId);
   }
 
@@ -108,6 +114,51 @@ public class Main {
     }
 
     outputStream.writeByte(value);
+  }
+
+  private static void skipNullableString(DataInputStream inputStream) throws IOException {
+    short length = inputStream.readShort();
+    if (length < 0) {
+      return;
+    }
+
+    inputStream.skipNBytes(length);
+  }
+
+  private static void skipCompactString(DataInputStream inputStream) throws IOException {
+    int encodedLength = readUnsignedVarInt(inputStream);
+    if (encodedLength <= 0) {
+      throw new IOException("Invalid compact string length: " + encodedLength);
+    }
+
+    inputStream.skipNBytes(encodedLength - 1L);
+  }
+
+  private static void skipTaggedFields(DataInputStream inputStream) throws IOException {
+    int taggedFieldCount = readUnsignedVarInt(inputStream);
+    for (int i = 0; i < taggedFieldCount; i++) {
+      readUnsignedVarInt(inputStream);
+      int fieldSize = readUnsignedVarInt(inputStream);
+      inputStream.skipNBytes(fieldSize);
+    }
+  }
+
+  private static int readUnsignedVarInt(DataInputStream inputStream) throws IOException {
+    int value = 0;
+    int shift = 0;
+
+    while (true) {
+      int nextByte = inputStream.readUnsignedByte();
+      value |= (nextByte & 0x7f) << shift;
+      if ((nextByte & 0x80) == 0) {
+        return value;
+      }
+
+      shift += 7;
+      if (shift > 28) {
+        throw new IOException("Invalid unsigned varint");
+      }
+    }
   }
 
   private record RequestHeader(short apiVersion, int correlationId) {}

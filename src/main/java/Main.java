@@ -14,6 +14,9 @@ public class Main {
   private static final short ERROR_CODE_NONE = 0;
   private static final short ERROR_CODE_UNSUPPORTED_VERSION = 35;
   private static final short API_KEY_API_VERSIONS = 18;
+  private static final short API_KEY_DESCRIBE_TOPIC_PARTITIONS = 75;
+  private static final short DESCRIBE_TOPIC_PARTITIONS_MIN_VERSION = 0;
+  private static final short DESCRIBE_TOPIC_PARTITIONS_MAX_VERSION = 0;
   private static final int THROTTLE_TIME_MS = 0;
 
   public static void main(String[] args) {
@@ -95,16 +98,31 @@ public class Main {
     DataOutputStream outputStream = new DataOutputStream(buffer);
 
     outputStream.writeShort(errorCode);
-    writeUnsignedVarInt(outputStream, 2);
-    outputStream.writeShort(API_KEY_API_VERSIONS);
-    outputStream.writeShort(SUPPORTED_API_VERSION_MIN);
-    outputStream.writeShort(SUPPORTED_API_VERSION_MAX);
-    outputStream.writeByte(0);
+    writeUnsignedVarInt(outputStream, 3);
+    writeApiVersionEntry(outputStream, API_KEY_API_VERSIONS, SUPPORTED_API_VERSION_MIN, SUPPORTED_API_VERSION_MAX);
+    writeApiVersionEntry(
+        outputStream,
+        API_KEY_DESCRIBE_TOPIC_PARTITIONS,
+        DESCRIBE_TOPIC_PARTITIONS_MIN_VERSION,
+        DESCRIBE_TOPIC_PARTITIONS_MAX_VERSION
+    );
     outputStream.writeInt(THROTTLE_TIME_MS);
     outputStream.writeByte(0);
 
     outputStream.flush();
     return buffer.toByteArray();
+  }
+
+  private static void writeApiVersionEntry(
+      DataOutputStream outputStream,
+      short apiKey,
+      short minVersion,
+      short maxVersion
+  ) throws IOException {
+    outputStream.writeShort(apiKey);
+    outputStream.writeShort(minVersion);
+    outputStream.writeShort(maxVersion);
+    outputStream.writeByte(0);
   }
 
   private static void writeUnsignedVarInt(DataOutputStream outputStream, int value) throws IOException {

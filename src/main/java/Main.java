@@ -25,9 +25,12 @@ public class Main {
   private static final short ERROR_CODE_UNKNOWN_TOPIC_OR_PARTITION = 3;
   private static final short ERROR_CODE_UNSUPPORTED_VERSION = 35;
 
+  private static final short API_KEY_FETCH = 1;
   private static final short API_KEY_API_VERSIONS = 18;
   private static final short API_KEY_DESCRIBE_TOPIC_PARTITIONS = 75;
 
+  private static final short FETCH_MIN_VERSION = 0;
+  private static final short FETCH_MAX_VERSION = 16;
   private static final short API_VERSIONS_MIN_VERSION = 0;
   private static final short API_VERSIONS_MAX_VERSION = 4;
   private static final short DESCRIBE_TOPIC_PARTITIONS_MIN_VERSION = 0;
@@ -339,7 +342,8 @@ public class Main {
     DataOutputStream outputStream = new DataOutputStream(buffer);
 
     outputStream.writeShort(errorCode);
-    writeUnsignedVarInt(outputStream, 3);
+    writeUnsignedVarInt(outputStream, 4);
+    writeApiVersionEntry(outputStream, API_KEY_FETCH, FETCH_MIN_VERSION, FETCH_MAX_VERSION);
     writeApiVersionEntry(outputStream, API_KEY_API_VERSIONS, API_VERSIONS_MIN_VERSION, API_VERSIONS_MAX_VERSION);
     writeApiVersionEntry(
         outputStream,
@@ -360,10 +364,12 @@ public class Main {
   ) throws IOException {
     ByteArrayOutputStream buffer = new ByteArrayOutputStream();
     DataOutputStream outputStream = new DataOutputStream(buffer);
+    List<String> sortedTopicNames = new ArrayList<>(topicNames);
+    sortedTopicNames.sort(String::compareTo);
 
     outputStream.writeInt(THROTTLE_TIME_MS);
-    writeUnsignedVarInt(outputStream, topicNames.size() + 1);
-    for (String topicName : topicNames) {
+    writeUnsignedVarInt(outputStream, sortedTopicNames.size() + 1);
+    for (String topicName : sortedTopicNames) {
       TopicMetadata topicMetadata = clusterMetadata.findTopic(topicName);
       if (topicMetadata == null || topicMetadata.name == null) {
         writeUnknownTopicResponse(outputStream, topicName);

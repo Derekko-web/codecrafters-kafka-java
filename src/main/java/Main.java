@@ -307,7 +307,7 @@ public class Main {
 
   private static void writeResponse(DataOutputStream outputStream, Request request, ClusterMetadata clusterMetadata) throws IOException {
     if (request.apiKey == API_KEY_FETCH) {
-      writeFetchResponse(outputStream, request.correlationId, request.fetchSessionId, request.fetchTopics);
+      writeFetchResponse(outputStream, request.correlationId, request.fetchSessionId, request.fetchTopics, clusterMetadata);
       return;
     }
 
@@ -340,9 +340,10 @@ public class Main {
       DataOutputStream outputStream,
       int correlationId,
       int sessionId,
-      List<FetchTopicRequest> fetchTopics
+      List<FetchTopicRequest> fetchTopics,
+      ClusterMetadata clusterMetadata
   ) throws IOException {
-    byte[] responseBody = buildFetchResponseBody(sessionId, fetchTopics);
+    byte[] responseBody = buildFetchResponseBody(sessionId, fetchTopics, clusterMetadata);
     outputStream.writeInt(Integer.BYTES + 1 + responseBody.length);
     outputStream.writeInt(correlationId);
     outputStream.writeByte(0);
@@ -411,7 +412,11 @@ public class Main {
     return buffer.toByteArray();
   }
 
-  private static byte[] buildFetchResponseBody(int sessionId, List<FetchTopicRequest> fetchTopics) throws IOException {
+  private static byte[] buildFetchResponseBody(
+      int sessionId,
+      List<FetchTopicRequest> fetchTopics,
+      ClusterMetadata clusterMetadata
+  ) throws IOException {
     ByteArrayOutputStream buffer = new ByteArrayOutputStream();
     DataOutputStream outputStream = new DataOutputStream(buffer);
 
@@ -420,10 +425,12 @@ public class Main {
     outputStream.writeInt(sessionId);
     writeUnsignedVarInt(outputStream, fetchTopics.size() + 1);
     for (FetchTopicRequest fetchTopic : fetchTopics) {
+      TopicMetadata topicMetadata = clusterMetadata.findTopic(fetchTopic.topicId);
       outputStream.write(fetchTopic.topicId);
       writeUnsignedVarInt(outputStream, fetchTopic.partitionIndexes.size() + 1);
       for (int partitionIndex : fetchTopic.partitionIndexes) {
-        writeFetchUnknownTopicPartition(outputStream, partitionIndex);
+        PartitionMetadata partitionMetadata = topicMetadata == null ? null : topicMetadata.findPartition(partitionIndex);
+        writeFetchPartitionResponse(outputStream, partitionIndex, topicMetadata, partitionMetadata);
       }
       outputStream.writeByte(0);
     }
@@ -433,15 +440,26 @@ public class Main {
     return buffer.toByteArray();
   }
 
-  private static void writeFetchUnknownTopicPartition(DataOutputStream outputStream, int partitionIndex) throws IOException {
+  private static void writeFetchPartitionResponse(
+      DataOutputStream outputStream,
+      int partitionIndex,
+      TopicMetadata topicMetadata,
+      PartitionMetadata partitionMetadata
+  ) throws IOException {
     outputStream.writeInt(partitionIndex);
-    outputStream.writeShort(ERROR_CODE_UNKNOWN_TOPIC_ID);
+    if (topicMetadata == null) {
+      outputStream.writeShort(ERROR_CODE_UNKNOWN_TOPIC_ID);
+    } else if (partitionMetadata == null) {
+      outputStream.writeShort(ERROR_CODE_UNKNOWN_TOPIC_OR_PARTITION);
+    } else {
+      outputStream.writeShort(ERROR_CODE_NONE);
+    }
     outputStream.writeLong(0);
     outputStream.writeLong(0);
     outputStream.writeLong(0);
     outputStream.writeByte(0);
     outputStream.writeInt(-1);
-    outputStream.writeByte(0);
+    outputStream.writeByte(partitionMetadata == null ? 0 : 1);
     outputStream.writeByte(0);
   }
 
@@ -770,6 +788,10 @@ public class Main {
       return topicsByName.get(topicName);
     }
 
+    private TopicMetadata findTopic(byte[] topicId) {
+      return topicsById.get(uuidKey(topicId));
+    }
+
     private void recordTopic(String topicName, byte[] topicId) {
       String topicIdKey = uuidKey(topicId);
       TopicMetadata topicMetadata = topicsById.computeIfAbsent(topicIdKey, ignored -> new TopicMetadata(topicId.clone()));
@@ -814,6 +836,15 @@ public class Main {
 
       partitions.add(partitionMetadata);
       partitions.sort(Comparator.comparingInt(partition -> partition.partitionId));
+    }
+
+    private PartitionMetadata findPartition(int partitionId) {
+      for (PartitionMetadata partition : partitions) {
+        if (partition.partitionId == partitionId) {
+          return partition;
+        }
+      }
+      return null;
     }
   }
 

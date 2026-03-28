@@ -91,7 +91,12 @@ public class Main {
     if (metadataLogPath != null && Files.isRegularFile(metadataLogPath)) {
       parseClusterMetadataLog(metadataLogPath, clusterMetadata);
     }
-    return new BrokerState(clusterMetadata, brokerPaths.dataLogDirs, loadDataDirectoryIds(brokerPaths.dataLogDirs));
+    return new BrokerState(
+        clusterMetadata,
+        brokerPaths.dataLogDirs,
+        loadDataDirectoryIds(brokerPaths.dataLogDirs),
+        loadDataDirectoriesById(brokerPaths.dataLogDirs)
+    );
   }
 
   private static BrokerPaths resolveBrokerPaths(String[] args) throws IOException {
@@ -477,13 +482,17 @@ public class Main {
     for (ProduceTopicRequest produceTopic : produceTopics) {
       TopicMetadata topicMetadata = brokerState.clusterMetadata.findTopic(produceTopic.topicName);
       writeCompactString(outputStream, produceTopic.topicName);
-      writeUnsignedVarInt(outputStream, produceTopic.partitionIndexes.size() + 1);
-      for (int partitionIndex : produceTopic.partitionIndexes) {
-        PartitionMetadata partitionMetadata = topicMetadata == null ? null : topicMetadata.findPartition(partitionIndex);
-        boolean validPartition = topicMetadata != null
-            && partitionMetadata != null
-            && partitionMetadata.matchesLogDirectory(brokerState.dataLogDirectoryIds);
-        outputStream.writeInt(partitionIndex);
+      writeUnsignedVarInt(outputStream, produceTopic.partitions.size() + 1);
+      for (ProducePartitionRequest producePartition : produceTopic.partitions) {
+        PartitionMetadata partitionMetadata = topicMetadata == null ? null : topicMetadata.findPartition(producePartition.partitionIndex);
+        Path logSegmentPath = topicMetadata == null || partitionMetadata == null
+            ? null
+            : resolveProduceLogSegmentPath(brokerState, produceTopic.topicName, partitionMetadata);
+        boolean validPartition = logSegmentPath != null;
+        if (validPartition && producePartition.records != null) {
+          persistProduceRecords(logSegmentPath, producePartition.records);
+        }
+        outputStream.writeInt(producePartition.partitionIndex);
         outputStream.writeShort(validPartition ? ERROR_CODE_NONE : ERROR_CODE_UNKNOWN_TOPIC_OR_PARTITION);
         outputStream.writeLong(validPartition ? 0 : -1);
         outputStream.writeLong(-1);
@@ -655,6 +664,17 @@ public class Main {
     return Set.copyOf(dataDirectoryIds);
   }
 
+  private static Map<String, Path> loadDataDirectoriesById(List<Path> dataLogDirs) throws IOException {
+    Map<String, Path> directoriesById = new HashMap<>();
+    for (Path dataLogDir : dataLogDirs) {
+      String directoryId = readDirectoryId(dataLogDir);
+      if (directoryId != null) {
+        directoriesById.put(directoryId, dataLogDir);
+      }
+    }
+    return Map.copyOf(directoriesById);
+  }
+
   private static String readDirectoryId(Path dataLogDir) throws IOException {
     Path metaPropertiesPath = dataLogDir.resolve("meta.properties");
     if (!Files.isRegularFile(metaPropertiesPath)) {
@@ -690,6 +710,25 @@ public class Main {
           .min(Comparator.comparing(path -> path.getFileName().toString()))
           .orElse(null);
     }
+  }
+
+  private static Path resolveProduceLogSegmentPath(
+      BrokerState brokerState,
+      String topicName,
+      PartitionMetadata partitionMetadata
+  ) throws IOException {
+    Path logDir = partitionMetadata.resolveDataLogDir(brokerState.dataLogDirs, brokerState.dataLogDirsById);
+    if (logDir == null) {
+      return null;
+    }
+
+    Path partitionDir = logDir.resolve(topicName + "-" + partitionMetadata.partitionId);
+    Files.createDirectories(partitionDir);
+    return partitionDir.resolve(METADATA_LOG_FILE);
+  }
+
+  private static void persistProduceRecords(Path logSegmentPath, byte[] records) throws IOException {
+    Files.write(logSegmentPath, records);
   }
 
   private static void writeUnsignedVarInt(DataOutputStream outputStream, int value) throws IOException {
@@ -738,15 +777,16 @@ public class Main {
     String topicName = readCompactString(inputStream);
 
     int partitionCount = readCompactArrayLength(inputStream);
-    List<Integer> partitionIndexes = new ArrayList<>(partitionCount);
+    List<ProducePartitionRequest> partitions = new ArrayList<>(partitionCount);
     for (int i = 0; i < partitionCount; i++) {
-      partitionIndexes.add(inputStream.readInt());
-      skipCompactNullableBytes(inputStream);
+      int partitionIndex = inputStream.readInt();
+      byte[] records = readCompactNullableBytes(inputStream);
       skipTaggedFields(inputStream);
+      partitions.add(new ProducePartitionRequest(partitionIndex, records));
     }
 
     skipTaggedFields(inputStream);
-    return new ProduceTopicRequest(topicName, partitionIndexes);
+    return new ProduceTopicRequest(topicName, partitions);
   }
 
   private static FetchRequestData readFetchRequest(DataInputStream inputStream, short apiVersion) throws IOException {
@@ -849,6 +889,19 @@ public class Main {
     }
 
     inputStream.skipNBytes(encodedLength - 1L);
+  }
+
+  private static byte[] readCompactNullableBytes(DataInputStream inputStream) throws IOException {
+    int encodedLength = readUnsignedVarInt(inputStream);
+    if (encodedLength == 0) {
+      return null;
+    }
+
+    byte[] bytes = inputStream.readNBytes(encodedLength - 1);
+    if (bytes.length != encodedLength - 1) {
+      throw new EOFException("Unexpected end of stream while reading compact nullable bytes");
+    }
+    return bytes;
   }
 
   private static void skipNullableCursor(DataInputStream inputStream) throws IOException {
@@ -1122,6 +1175,21 @@ public class Main {
 
       return false;
     }
+
+    private Path resolveDataLogDir(List<Path> dataLogDirs, Map<String, Path> dataLogDirsById) {
+      if (directoryIds.length == 0) {
+        return dataLogDirs.isEmpty() ? null : dataLogDirs.get(0);
+      }
+
+      for (String directoryId : directoryIds) {
+        Path dataLogDir = dataLogDirsById.get(directoryId);
+        if (dataLogDir != null) {
+          return dataLogDir;
+        }
+      }
+
+      return null;
+    }
   }
 
   private record Request(
@@ -1134,7 +1202,9 @@ public class Main {
       List<FetchTopicRequest> fetchTopics
   ) {}
 
-  private record ProduceTopicRequest(String topicName, List<Integer> partitionIndexes) {}
+  private record ProduceTopicRequest(String topicName, List<ProducePartitionRequest> partitions) {}
+
+  private record ProducePartitionRequest(int partitionIndex, byte[] records) {}
 
   private record FetchRequestData(int sessionId, List<FetchTopicRequest> topics) {}
 
@@ -1142,5 +1212,10 @@ public class Main {
 
   private record BrokerPaths(Path metadataLogPath, List<Path> dataLogDirs) {}
 
-  private record BrokerState(ClusterMetadata clusterMetadata, List<Path> dataLogDirs, Set<String> dataLogDirectoryIds) {}
+  private record BrokerState(
+      ClusterMetadata clusterMetadata,
+      List<Path> dataLogDirs,
+      Set<String> dataLogDirectoryIds,
+      Map<String, Path> dataLogDirsById
+  ) {}
 }

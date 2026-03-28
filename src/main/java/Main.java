@@ -23,6 +23,7 @@ public class Main {
 
   private static final short ERROR_CODE_NONE = 0;
   private static final short ERROR_CODE_UNKNOWN_TOPIC_OR_PARTITION = 3;
+  private static final short ERROR_CODE_UNKNOWN_TOPIC_ID = 100;
   private static final short ERROR_CODE_UNSUPPORTED_VERSION = 35;
 
   private static final short API_KEY_FETCH = 1;
@@ -285,8 +286,11 @@ public class Main {
 
     List<String> topicNames = List.of();
     int fetchSessionId = 0;
+    List<FetchTopicRequest> fetchTopics = List.of();
     if (apiKey == API_KEY_FETCH) {
-      fetchSessionId = readFetchRequest(inputStream, apiVersion);
+      FetchRequestData fetchRequestData = readFetchRequest(inputStream, apiVersion);
+      fetchSessionId = fetchRequestData.sessionId;
+      fetchTopics = fetchRequestData.topics;
     } else if (apiKey == API_KEY_DESCRIBE_TOPIC_PARTITIONS) {
       topicNames = readDescribeTopicNames(inputStream);
       inputStream.readInt();
@@ -298,12 +302,12 @@ public class Main {
       skipTaggedFields(inputStream);
     }
 
-    return new Request(apiKey, apiVersion, correlationId, topicNames, fetchSessionId);
+    return new Request(apiKey, apiVersion, correlationId, topicNames, fetchSessionId, fetchTopics);
   }
 
   private static void writeResponse(DataOutputStream outputStream, Request request, ClusterMetadata clusterMetadata) throws IOException {
     if (request.apiKey == API_KEY_FETCH) {
-      writeFetchResponse(outputStream, request.correlationId, request.fetchSessionId);
+      writeFetchResponse(outputStream, request.correlationId, request.fetchSessionId, request.fetchTopics);
       return;
     }
 
@@ -332,8 +336,13 @@ public class Main {
     outputStream.flush();
   }
 
-  private static void writeFetchResponse(DataOutputStream outputStream, int correlationId, int sessionId) throws IOException {
-    byte[] responseBody = buildFetchResponseBody(sessionId);
+  private static void writeFetchResponse(
+      DataOutputStream outputStream,
+      int correlationId,
+      int sessionId,
+      List<FetchTopicRequest> fetchTopics
+  ) throws IOException {
+    byte[] responseBody = buildFetchResponseBody(sessionId, fetchTopics);
     outputStream.writeInt(Integer.BYTES + 1 + responseBody.length);
     outputStream.writeInt(correlationId);
     outputStream.writeByte(0);
@@ -402,18 +411,38 @@ public class Main {
     return buffer.toByteArray();
   }
 
-  private static byte[] buildFetchResponseBody(int sessionId) throws IOException {
+  private static byte[] buildFetchResponseBody(int sessionId, List<FetchTopicRequest> fetchTopics) throws IOException {
     ByteArrayOutputStream buffer = new ByteArrayOutputStream();
     DataOutputStream outputStream = new DataOutputStream(buffer);
 
     outputStream.writeInt(THROTTLE_TIME_MS);
     outputStream.writeShort(FETCH_RESPONSE_ERROR_CODE);
     outputStream.writeInt(sessionId);
-    writeUnsignedVarInt(outputStream, 1);
+    writeUnsignedVarInt(outputStream, fetchTopics.size() + 1);
+    for (FetchTopicRequest fetchTopic : fetchTopics) {
+      outputStream.write(fetchTopic.topicId);
+      writeUnsignedVarInt(outputStream, fetchTopic.partitionIndexes.size() + 1);
+      for (int partitionIndex : fetchTopic.partitionIndexes) {
+        writeFetchUnknownTopicPartition(outputStream, partitionIndex);
+      }
+      outputStream.writeByte(0);
+    }
     outputStream.writeByte(0);
 
     outputStream.flush();
     return buffer.toByteArray();
+  }
+
+  private static void writeFetchUnknownTopicPartition(DataOutputStream outputStream, int partitionIndex) throws IOException {
+    outputStream.writeInt(partitionIndex);
+    outputStream.writeShort(ERROR_CODE_UNKNOWN_TOPIC_ID);
+    outputStream.writeLong(0);
+    outputStream.writeLong(0);
+    outputStream.writeLong(0);
+    outputStream.writeByte(0);
+    outputStream.writeInt(-1);
+    outputStream.writeByte(0);
+    outputStream.writeByte(0);
   }
 
   private static void writeUnknownTopicResponse(DataOutputStream outputStream, String topicName) throws IOException {
@@ -504,7 +533,7 @@ public class Main {
     return topicNames;
   }
 
-  private static int readFetchRequest(DataInputStream inputStream, short apiVersion) throws IOException {
+  private static FetchRequestData readFetchRequest(DataInputStream inputStream, short apiVersion) throws IOException {
     inputStream.readInt();
     inputStream.readInt();
     inputStream.readInt();
@@ -513,8 +542,9 @@ public class Main {
     inputStream.readInt();
 
     int topicCount = readCompactArrayLength(inputStream);
+    List<FetchTopicRequest> topics = new ArrayList<>(topicCount);
     for (int i = 0; i < topicCount; i++) {
-      readFetchTopic(inputStream, apiVersion);
+      topics.add(readFetchTopic(inputStream, apiVersion));
     }
 
     int forgottenTopicCount = readCompactArrayLength(inputStream);
@@ -524,19 +554,22 @@ public class Main {
 
     readCompactString(inputStream);
     skipTaggedFields(inputStream);
-    return sessionId;
+    return new FetchRequestData(sessionId, topics);
   }
 
-  private static void readFetchTopic(DataInputStream inputStream, short apiVersion) throws IOException {
+  private static FetchTopicRequest readFetchTopic(DataInputStream inputStream, short apiVersion) throws IOException {
+    byte[] topicId;
     if (apiVersion >= 13) {
-      inputStream.readFully(new byte[16]);
+      topicId = inputStream.readNBytes(16);
     } else {
       readCompactString(inputStream);
+      topicId = ZERO_UUID.clone();
     }
 
     int partitionCount = readCompactArrayLength(inputStream);
+    List<Integer> partitionIndexes = new ArrayList<>(partitionCount);
     for (int i = 0; i < partitionCount; i++) {
-      inputStream.readInt();
+      partitionIndexes.add(inputStream.readInt());
       inputStream.readInt();
       inputStream.readLong();
       inputStream.readInt();
@@ -546,6 +579,7 @@ public class Main {
     }
 
     skipTaggedFields(inputStream);
+    return new FetchTopicRequest(topicId, partitionIndexes);
   }
 
   private static void readForgottenFetchTopic(DataInputStream inputStream, short apiVersion) throws IOException {
@@ -799,5 +833,16 @@ public class Main {
     }
   }
 
-  private record Request(short apiKey, short apiVersion, int correlationId, List<String> topicNames, int fetchSessionId) {}
+  private record Request(
+      short apiKey,
+      short apiVersion,
+      int correlationId,
+      List<String> topicNames,
+      int fetchSessionId,
+      List<FetchTopicRequest> fetchTopics
+  ) {}
+
+  private record FetchRequestData(int sessionId, List<FetchTopicRequest> topics) {}
+
+  private record FetchTopicRequest(byte[] topicId, List<Integer> partitionIndexes) {}
 }

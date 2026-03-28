@@ -11,12 +11,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 
 public class Main {
   private static final int PORT = 9092;
@@ -88,7 +91,7 @@ public class Main {
     if (metadataLogPath != null && Files.isRegularFile(metadataLogPath)) {
       parseClusterMetadataLog(metadataLogPath, clusterMetadata);
     }
-    return new BrokerState(clusterMetadata, brokerPaths.dataLogDirs);
+    return new BrokerState(clusterMetadata, brokerPaths.dataLogDirs, loadDataDirectoryIds(brokerPaths.dataLogDirs));
   }
 
   private static BrokerPaths resolveBrokerPaths(String[] args) throws IOException {
@@ -258,14 +261,14 @@ public class Main {
     int leaderId = valueBuffer.getInt();
     int leaderEpoch = valueBuffer.getInt();
     valueBuffer.getInt();
+    String[] directoryIds = new String[0];
 
     if (version >= 1) {
-      int directoryCount = readCompactArrayLength(valueBuffer);
-      skipBytes(valueBuffer, directoryCount * 16);
+      directoryIds = readCompactUuidArrayKeys(valueBuffer);
     }
 
     skipTaggedFields(valueBuffer);
-    clusterMetadata.recordPartition(topicId, new PartitionMetadata(partitionId, leaderId, leaderEpoch, replicas, isr));
+    clusterMetadata.recordPartition(topicId, new PartitionMetadata(partitionId, leaderId, leaderEpoch, replicas, isr, directoryIds));
   }
 
   private static void parseRemoveTopicRecord(ByteBuffer valueBuffer, ClusterMetadata clusterMetadata) throws IOException {
@@ -336,7 +339,7 @@ public class Main {
 
   private static void writeResponse(DataOutputStream outputStream, Request request, BrokerState brokerState) throws IOException {
     if (request.apiKey == API_KEY_PRODUCE) {
-      writeProduceResponse(outputStream, request.correlationId, request.produceTopics);
+      writeProduceResponse(outputStream, request.correlationId, request.produceTopics, brokerState);
       return;
     }
 
@@ -393,9 +396,10 @@ public class Main {
   private static void writeProduceResponse(
       DataOutputStream outputStream,
       int correlationId,
-      List<ProduceTopicRequest> produceTopics
+      List<ProduceTopicRequest> produceTopics,
+      BrokerState brokerState
   ) throws IOException {
-    byte[] responseBody = buildProduceResponseBody(produceTopics);
+    byte[] responseBody = buildProduceResponseBody(produceTopics, brokerState);
     outputStream.writeInt(Integer.BYTES + 1 + responseBody.length);
     outputStream.writeInt(correlationId);
     outputStream.writeByte(0);
@@ -465,20 +469,25 @@ public class Main {
     return buffer.toByteArray();
   }
 
-  private static byte[] buildProduceResponseBody(List<ProduceTopicRequest> produceTopics) throws IOException {
+  private static byte[] buildProduceResponseBody(List<ProduceTopicRequest> produceTopics, BrokerState brokerState) throws IOException {
     ByteArrayOutputStream buffer = new ByteArrayOutputStream();
     DataOutputStream outputStream = new DataOutputStream(buffer);
 
     writeUnsignedVarInt(outputStream, produceTopics.size() + 1);
     for (ProduceTopicRequest produceTopic : produceTopics) {
+      TopicMetadata topicMetadata = brokerState.clusterMetadata.findTopic(produceTopic.topicName);
       writeCompactString(outputStream, produceTopic.topicName);
       writeUnsignedVarInt(outputStream, produceTopic.partitionIndexes.size() + 1);
       for (int partitionIndex : produceTopic.partitionIndexes) {
+        PartitionMetadata partitionMetadata = topicMetadata == null ? null : topicMetadata.findPartition(partitionIndex);
+        boolean validPartition = topicMetadata != null
+            && partitionMetadata != null
+            && partitionMetadata.matchesLogDirectory(brokerState.dataLogDirectoryIds);
         outputStream.writeInt(partitionIndex);
-        outputStream.writeShort(ERROR_CODE_UNKNOWN_TOPIC_OR_PARTITION);
+        outputStream.writeShort(validPartition ? ERROR_CODE_NONE : ERROR_CODE_UNKNOWN_TOPIC_OR_PARTITION);
+        outputStream.writeLong(validPartition ? 0 : -1);
         outputStream.writeLong(-1);
-        outputStream.writeLong(-1);
-        outputStream.writeLong(-1);
+        outputStream.writeLong(validPartition ? 0 : -1);
         writeUnsignedVarInt(outputStream, 1);
         outputStream.writeByte(0);
         outputStream.writeByte(0);
@@ -633,6 +642,36 @@ public class Main {
     }
 
     return new byte[0];
+  }
+
+  private static Set<String> loadDataDirectoryIds(List<Path> dataLogDirs) throws IOException {
+    Set<String> dataDirectoryIds = new HashSet<>();
+    for (Path dataLogDir : dataLogDirs) {
+      String directoryId = readDirectoryId(dataLogDir);
+      if (directoryId != null) {
+        dataDirectoryIds.add(directoryId);
+      }
+    }
+    return Set.copyOf(dataDirectoryIds);
+  }
+
+  private static String readDirectoryId(Path dataLogDir) throws IOException {
+    Path metaPropertiesPath = dataLogDir.resolve("meta.properties");
+    if (!Files.isRegularFile(metaPropertiesPath)) {
+      return null;
+    }
+
+    Properties properties = new Properties();
+    try (var inputStream = Files.newInputStream(metaPropertiesPath)) {
+      properties.load(inputStream);
+    }
+
+    String directoryId = properties.getProperty("directory.id");
+    if (directoryId == null || directoryId.isBlank()) {
+      return null;
+    }
+
+    return uuidKey(decodeUuidString(directoryId.trim()));
   }
 
   private static Path resolvePartitionLogSegment(Path partitionDir) throws IOException {
@@ -871,10 +910,31 @@ public class Main {
     return values;
   }
 
+  private static String[] readCompactUuidArrayKeys(ByteBuffer buffer) throws IOException {
+    int length = readCompactArrayLength(buffer);
+    String[] values = new String[length];
+    for (int i = 0; i < length; i++) {
+      values[i] = uuidKey(readUuid(buffer));
+    }
+    return values;
+  }
+
   private static byte[] readUuid(ByteBuffer buffer) {
     byte[] uuid = new byte[16];
     buffer.get(uuid);
     return uuid;
+  }
+
+  private static byte[] decodeUuidString(String value) {
+    try {
+      return Base64.getUrlDecoder().decode(value);
+    } catch (IllegalArgumentException ignored) {
+      java.util.UUID uuid = java.util.UUID.fromString(value);
+      ByteBuffer buffer = ByteBuffer.allocate(16);
+      buffer.putLong(uuid.getMostSignificantBits());
+      buffer.putLong(uuid.getLeastSignificantBits());
+      return buffer.array();
+    }
   }
 
   private static void skipTaggedFields(ByteBuffer buffer) throws IOException {
@@ -1031,13 +1091,36 @@ public class Main {
     private final int leaderEpoch;
     private final int[] replicas;
     private final int[] isr;
+    private final String[] directoryIds;
 
-    private PartitionMetadata(int partitionId, int leaderId, int leaderEpoch, int[] replicas, int[] isr) {
+    private PartitionMetadata(
+        int partitionId,
+        int leaderId,
+        int leaderEpoch,
+        int[] replicas,
+        int[] isr,
+        String[] directoryIds
+    ) {
       this.partitionId = partitionId;
       this.leaderId = leaderId;
       this.leaderEpoch = leaderEpoch;
       this.replicas = replicas.clone();
       this.isr = isr.clone();
+      this.directoryIds = directoryIds.clone();
+    }
+
+    private boolean matchesLogDirectory(Set<String> brokerDirectoryIds) {
+      if (directoryIds.length == 0 || brokerDirectoryIds.isEmpty()) {
+        return true;
+      }
+
+      for (String directoryId : directoryIds) {
+        if (brokerDirectoryIds.contains(directoryId)) {
+          return true;
+        }
+      }
+
+      return false;
     }
   }
 
@@ -1059,5 +1142,5 @@ public class Main {
 
   private record BrokerPaths(Path metadataLogPath, List<Path> dataLogDirs) {}
 
-  private record BrokerState(ClusterMetadata clusterMetadata, List<Path> dataLogDirs) {}
+  private record BrokerState(ClusterMetadata clusterMetadata, List<Path> dataLogDirs, Set<String> dataLogDirectoryIds) {}
 }

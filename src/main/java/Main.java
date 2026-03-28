@@ -8,6 +8,10 @@ import java.net.Socket;
 public class Main {
   private static final int PORT = 9092;
   private static final int RESPONSE_SIZE = 0;
+  private static final short SUPPORTED_API_VERSION_MIN = 0;
+  private static final short SUPPORTED_API_VERSION_MAX = 4;
+  private static final short ERROR_CODE_NONE = 0;
+  private static final short ERROR_CODE_UNSUPPORTED_VERSION = 35;
 
   public static void main(String[] args) {
     try (ServerSocket serverSocket = new ServerSocket()) {
@@ -18,8 +22,9 @@ public class Main {
 
       while (true) {
         try (Socket clientSocket = serverSocket.accept()) {
-          int correlationId = readCorrelationId(clientSocket);
-          writeResponse(clientSocket, correlationId);
+          RequestHeader requestHeader = readRequestHeader(clientSocket);
+          short errorCode = getErrorCode(requestHeader.apiVersion);
+          writeResponse(clientSocket, requestHeader.correlationId, errorCode);
         }
       }
     } catch (IOException e) {
@@ -27,18 +32,30 @@ public class Main {
     }
   }
 
-  private static int readCorrelationId(Socket clientSocket) throws IOException {
+  private static RequestHeader readRequestHeader(Socket clientSocket) throws IOException {
     DataInputStream inputStream = new DataInputStream(clientSocket.getInputStream());
     inputStream.readInt();
     inputStream.readShort();
-    inputStream.readShort();
-    return inputStream.readInt();
+    short apiVersion = inputStream.readShort();
+    int correlationId = inputStream.readInt();
+    return new RequestHeader(apiVersion, correlationId);
   }
 
-  private static void writeResponse(Socket clientSocket, int correlationId) throws IOException {
+  private static short getErrorCode(short apiVersion) {
+    if (apiVersion >= SUPPORTED_API_VERSION_MIN && apiVersion <= SUPPORTED_API_VERSION_MAX) {
+      return ERROR_CODE_NONE;
+    }
+
+    return ERROR_CODE_UNSUPPORTED_VERSION;
+  }
+
+  private static void writeResponse(Socket clientSocket, int correlationId, short errorCode) throws IOException {
     DataOutputStream outputStream = new DataOutputStream(clientSocket.getOutputStream());
     outputStream.writeInt(RESPONSE_SIZE);
     outputStream.writeInt(correlationId);
+    outputStream.writeShort(errorCode);
     outputStream.flush();
   }
+
+  private record RequestHeader(short apiVersion, int correlationId) {}
 }

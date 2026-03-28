@@ -1,4 +1,5 @@
 import java.io.DataInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -7,11 +8,12 @@ import java.net.Socket;
 
 public class Main {
   private static final int PORT = 9092;
-  private static final int RESPONSE_SIZE = 0;
   private static final short SUPPORTED_API_VERSION_MIN = 0;
   private static final short SUPPORTED_API_VERSION_MAX = 4;
   private static final short ERROR_CODE_NONE = 0;
   private static final short ERROR_CODE_UNSUPPORTED_VERSION = 35;
+  private static final short API_KEY_API_VERSIONS = 18;
+  private static final int THROTTLE_TIME_MS = 0;
 
   public static void main(String[] args) {
     try (ServerSocket serverSocket = new ServerSocket()) {
@@ -50,11 +52,38 @@ public class Main {
   }
 
   private static void writeResponse(Socket clientSocket, int correlationId, short errorCode) throws IOException {
+    byte[] responseBody = buildApiVersionsResponseBody(errorCode);
     DataOutputStream outputStream = new DataOutputStream(clientSocket.getOutputStream());
-    outputStream.writeInt(RESPONSE_SIZE);
+    outputStream.writeInt(Integer.BYTES + responseBody.length);
     outputStream.writeInt(correlationId);
-    outputStream.writeShort(errorCode);
+    outputStream.write(responseBody);
     outputStream.flush();
+  }
+
+  private static byte[] buildApiVersionsResponseBody(short errorCode) throws IOException {
+    ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+    DataOutputStream outputStream = new DataOutputStream(buffer);
+
+    outputStream.writeShort(errorCode);
+    writeUnsignedVarInt(outputStream, 2);
+    outputStream.writeShort(API_KEY_API_VERSIONS);
+    outputStream.writeShort(SUPPORTED_API_VERSION_MIN);
+    outputStream.writeShort(SUPPORTED_API_VERSION_MAX);
+    outputStream.writeByte(0);
+    outputStream.writeInt(THROTTLE_TIME_MS);
+    outputStream.writeByte(0);
+
+    outputStream.flush();
+    return buffer.toByteArray();
+  }
+
+  private static void writeUnsignedVarInt(DataOutputStream outputStream, int value) throws IOException {
+    while ((value & ~0x7f) != 0) {
+      outputStream.writeByte((value & 0x7f) | 0x80);
+      value >>>= 7;
+    }
+
+    outputStream.writeByte(value);
   }
 
   private record RequestHeader(short apiVersion, int correlationId) {}

@@ -1,6 +1,8 @@
-import java.io.DataInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -24,9 +26,7 @@ public class Main {
 
       while (true) {
         try (Socket clientSocket = serverSocket.accept()) {
-          RequestHeader requestHeader = readRequestHeader(clientSocket);
-          short errorCode = getErrorCode(requestHeader.apiVersion);
-          writeResponse(clientSocket, requestHeader.correlationId, errorCode);
+          handleClient(clientSocket);
         }
       }
     } catch (IOException e) {
@@ -34,12 +34,37 @@ public class Main {
     }
   }
 
-  private static RequestHeader readRequestHeader(Socket clientSocket) throws IOException {
+  private static void handleClient(Socket clientSocket) throws IOException {
     DataInputStream inputStream = new DataInputStream(clientSocket.getInputStream());
-    inputStream.readInt();
-    inputStream.readShort();
-    short apiVersion = inputStream.readShort();
-    int correlationId = inputStream.readInt();
+    DataOutputStream outputStream = new DataOutputStream(clientSocket.getOutputStream());
+
+    while (true) {
+      RequestHeader requestHeader;
+      try {
+        requestHeader = readRequestHeader(inputStream);
+      } catch (EOFException ignored) {
+        return;
+      }
+
+      short errorCode = getErrorCode(requestHeader.apiVersion);
+      writeResponse(outputStream, requestHeader.correlationId, errorCode);
+    }
+  }
+
+  private static RequestHeader readRequestHeader(DataInputStream inputStream) throws IOException {
+    int messageSize = inputStream.readInt();
+    int minimumHeaderSize = Short.BYTES + Short.BYTES + Integer.BYTES;
+    if (messageSize < minimumHeaderSize) {
+      throw new IOException("Invalid message size: " + messageSize);
+    }
+
+    byte[] requestMessage = new byte[messageSize];
+    inputStream.readFully(requestMessage);
+
+    DataInputStream messageInputStream = new DataInputStream(new ByteArrayInputStream(requestMessage));
+    messageInputStream.readShort();
+    short apiVersion = messageInputStream.readShort();
+    int correlationId = messageInputStream.readInt();
     return new RequestHeader(apiVersion, correlationId);
   }
 
@@ -51,9 +76,8 @@ public class Main {
     return ERROR_CODE_UNSUPPORTED_VERSION;
   }
 
-  private static void writeResponse(Socket clientSocket, int correlationId, short errorCode) throws IOException {
+  private static void writeResponse(DataOutputStream outputStream, int correlationId, short errorCode) throws IOException {
     byte[] responseBody = buildApiVersionsResponseBody(errorCode);
-    DataOutputStream outputStream = new DataOutputStream(clientSocket.getOutputStream());
     outputStream.writeInt(Integer.BYTES + responseBody.length);
     outputStream.writeInt(correlationId);
     outputStream.write(responseBody);

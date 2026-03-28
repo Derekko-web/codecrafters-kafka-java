@@ -55,6 +55,7 @@ public class Main {
   private static final int RECORDS_OFFSET = 61;
   private static final int CONTROL_BATCH_MASK = 0x20;
   private static final int COMPRESSION_CODEC_MASK = 0x07;
+  private static final int FETCH_RESPONSE_ERROR_CODE = 0;
 
   public static void main(String[] args) {
     try {
@@ -283,7 +284,10 @@ public class Main {
     skipTaggedFields(inputStream);
 
     List<String> topicNames = List.of();
-    if (apiKey == API_KEY_DESCRIBE_TOPIC_PARTITIONS) {
+    int fetchSessionId = 0;
+    if (apiKey == API_KEY_FETCH) {
+      fetchSessionId = readFetchRequest(inputStream, apiVersion);
+    } else if (apiKey == API_KEY_DESCRIBE_TOPIC_PARTITIONS) {
       topicNames = readDescribeTopicNames(inputStream);
       inputStream.readInt();
       skipNullableCursor(inputStream);
@@ -294,10 +298,15 @@ public class Main {
       skipTaggedFields(inputStream);
     }
 
-    return new Request(apiKey, apiVersion, correlationId, topicNames);
+    return new Request(apiKey, apiVersion, correlationId, topicNames, fetchSessionId);
   }
 
   private static void writeResponse(DataOutputStream outputStream, Request request, ClusterMetadata clusterMetadata) throws IOException {
+    if (request.apiKey == API_KEY_FETCH) {
+      writeFetchResponse(outputStream, request.correlationId, request.fetchSessionId);
+      return;
+    }
+
     if (request.apiKey == API_KEY_DESCRIBE_TOPIC_PARTITIONS) {
       writeDescribeTopicPartitionsResponse(outputStream, request.correlationId, request.topicNames, clusterMetadata);
       return;
@@ -319,6 +328,15 @@ public class Main {
     byte[] responseBody = buildApiVersionsResponseBody(errorCode);
     outputStream.writeInt(Integer.BYTES + responseBody.length);
     outputStream.writeInt(correlationId);
+    outputStream.write(responseBody);
+    outputStream.flush();
+  }
+
+  private static void writeFetchResponse(DataOutputStream outputStream, int correlationId, int sessionId) throws IOException {
+    byte[] responseBody = buildFetchResponseBody(sessionId);
+    outputStream.writeInt(Integer.BYTES + 1 + responseBody.length);
+    outputStream.writeInt(correlationId);
+    outputStream.writeByte(0);
     outputStream.write(responseBody);
     outputStream.flush();
   }
@@ -378,6 +396,20 @@ public class Main {
       }
     }
     outputStream.writeByte(0xff);
+    outputStream.writeByte(0);
+
+    outputStream.flush();
+    return buffer.toByteArray();
+  }
+
+  private static byte[] buildFetchResponseBody(int sessionId) throws IOException {
+    ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+    DataOutputStream outputStream = new DataOutputStream(buffer);
+
+    outputStream.writeInt(THROTTLE_TIME_MS);
+    outputStream.writeShort(FETCH_RESPONSE_ERROR_CODE);
+    outputStream.writeInt(sessionId);
+    writeUnsignedVarInt(outputStream, 1);
     outputStream.writeByte(0);
 
     outputStream.flush();
@@ -470,6 +502,65 @@ public class Main {
     }
 
     return topicNames;
+  }
+
+  private static int readFetchRequest(DataInputStream inputStream, short apiVersion) throws IOException {
+    inputStream.readInt();
+    inputStream.readInt();
+    inputStream.readInt();
+    inputStream.readByte();
+    int sessionId = inputStream.readInt();
+    inputStream.readInt();
+
+    int topicCount = readCompactArrayLength(inputStream);
+    for (int i = 0; i < topicCount; i++) {
+      readFetchTopic(inputStream, apiVersion);
+    }
+
+    int forgottenTopicCount = readCompactArrayLength(inputStream);
+    for (int i = 0; i < forgottenTopicCount; i++) {
+      readForgottenFetchTopic(inputStream, apiVersion);
+    }
+
+    readCompactString(inputStream);
+    skipTaggedFields(inputStream);
+    return sessionId;
+  }
+
+  private static void readFetchTopic(DataInputStream inputStream, short apiVersion) throws IOException {
+    if (apiVersion >= 13) {
+      inputStream.readFully(new byte[16]);
+    } else {
+      readCompactString(inputStream);
+    }
+
+    int partitionCount = readCompactArrayLength(inputStream);
+    for (int i = 0; i < partitionCount; i++) {
+      inputStream.readInt();
+      inputStream.readInt();
+      inputStream.readLong();
+      inputStream.readInt();
+      inputStream.readLong();
+      inputStream.readInt();
+      skipTaggedFields(inputStream);
+    }
+
+    skipTaggedFields(inputStream);
+  }
+
+  private static void readForgottenFetchTopic(DataInputStream inputStream, short apiVersion) throws IOException {
+    if (apiVersion >= 13) {
+      inputStream.readFully(new byte[16]);
+    } else {
+      readCompactString(inputStream);
+    }
+
+    int partitionCount = readCompactArrayLength(inputStream);
+    for (int i = 0; i < partitionCount; i++) {
+      inputStream.readInt();
+    }
+
+    skipTaggedFields(inputStream);
   }
 
   private static String readCompactString(DataInputStream inputStream) throws IOException {
@@ -708,5 +799,5 @@ public class Main {
     }
   }
 
-  private record Request(short apiKey, short apiVersion, int correlationId, List<String> topicNames) {}
+  private record Request(short apiKey, short apiVersion, int correlationId, List<String> topicNames, int fetchSessionId) {}
 }

@@ -311,9 +311,12 @@ public class Main {
     skipTaggedFields(inputStream);
 
     List<String> topicNames = List.of();
+    List<ProduceTopicRequest> produceTopics = List.of();
     int fetchSessionId = 0;
     List<FetchTopicRequest> fetchTopics = List.of();
-    if (apiKey == API_KEY_FETCH) {
+    if (apiKey == API_KEY_PRODUCE) {
+      produceTopics = readProduceRequest(inputStream, apiVersion);
+    } else if (apiKey == API_KEY_FETCH) {
       FetchRequestData fetchRequestData = readFetchRequest(inputStream, apiVersion);
       fetchSessionId = fetchRequestData.sessionId;
       fetchTopics = fetchRequestData.topics;
@@ -328,10 +331,15 @@ public class Main {
       skipTaggedFields(inputStream);
     }
 
-    return new Request(apiKey, apiVersion, correlationId, topicNames, fetchSessionId, fetchTopics);
+    return new Request(apiKey, apiVersion, correlationId, topicNames, produceTopics, fetchSessionId, fetchTopics);
   }
 
   private static void writeResponse(DataOutputStream outputStream, Request request, BrokerState brokerState) throws IOException {
+    if (request.apiKey == API_KEY_PRODUCE) {
+      writeProduceResponse(outputStream, request.correlationId, request.produceTopics);
+      return;
+    }
+
     if (request.apiKey == API_KEY_FETCH) {
       writeFetchResponse(outputStream, request.correlationId, request.fetchSessionId, request.fetchTopics, brokerState);
       return;
@@ -375,6 +383,19 @@ public class Main {
       BrokerState brokerState
   ) throws IOException {
     byte[] responseBody = buildFetchResponseBody(sessionId, fetchTopics, brokerState);
+    outputStream.writeInt(Integer.BYTES + 1 + responseBody.length);
+    outputStream.writeInt(correlationId);
+    outputStream.writeByte(0);
+    outputStream.write(responseBody);
+    outputStream.flush();
+  }
+
+  private static void writeProduceResponse(
+      DataOutputStream outputStream,
+      int correlationId,
+      List<ProduceTopicRequest> produceTopics
+  ) throws IOException {
+    byte[] responseBody = buildProduceResponseBody(produceTopics);
     outputStream.writeInt(Integer.BYTES + 1 + responseBody.length);
     outputStream.writeInt(correlationId);
     outputStream.writeByte(0);
@@ -438,6 +459,33 @@ public class Main {
       }
     }
     outputStream.writeByte(0xff);
+    outputStream.writeByte(0);
+
+    outputStream.flush();
+    return buffer.toByteArray();
+  }
+
+  private static byte[] buildProduceResponseBody(List<ProduceTopicRequest> produceTopics) throws IOException {
+    ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+    DataOutputStream outputStream = new DataOutputStream(buffer);
+
+    writeUnsignedVarInt(outputStream, produceTopics.size() + 1);
+    for (ProduceTopicRequest produceTopic : produceTopics) {
+      writeCompactString(outputStream, produceTopic.topicName);
+      writeUnsignedVarInt(outputStream, produceTopic.partitionIndexes.size() + 1);
+      for (int partitionIndex : produceTopic.partitionIndexes) {
+        outputStream.writeInt(partitionIndex);
+        outputStream.writeShort(ERROR_CODE_UNKNOWN_TOPIC_OR_PARTITION);
+        outputStream.writeLong(-1);
+        outputStream.writeLong(-1);
+        outputStream.writeLong(-1);
+        writeUnsignedVarInt(outputStream, 1);
+        outputStream.writeByte(0);
+        outputStream.writeByte(0);
+      }
+      outputStream.writeByte(0);
+    }
+    outputStream.writeInt(THROTTLE_TIME_MS);
     outputStream.writeByte(0);
 
     outputStream.flush();
@@ -632,6 +680,36 @@ public class Main {
     return topicNames;
   }
 
+  private static List<ProduceTopicRequest> readProduceRequest(DataInputStream inputStream, short apiVersion) throws IOException {
+    skipCompactNullableString(inputStream);
+    inputStream.readShort();
+    inputStream.readInt();
+
+    int topicCount = readCompactArrayLength(inputStream);
+    List<ProduceTopicRequest> topics = new ArrayList<>(topicCount);
+    for (int i = 0; i < topicCount; i++) {
+      topics.add(readProduceTopic(inputStream, apiVersion));
+    }
+
+    skipTaggedFields(inputStream);
+    return topics;
+  }
+
+  private static ProduceTopicRequest readProduceTopic(DataInputStream inputStream, short apiVersion) throws IOException {
+    String topicName = readCompactString(inputStream);
+
+    int partitionCount = readCompactArrayLength(inputStream);
+    List<Integer> partitionIndexes = new ArrayList<>(partitionCount);
+    for (int i = 0; i < partitionCount; i++) {
+      partitionIndexes.add(inputStream.readInt());
+      skipCompactNullableBytes(inputStream);
+      skipTaggedFields(inputStream);
+    }
+
+    skipTaggedFields(inputStream);
+    return new ProduceTopicRequest(topicName, partitionIndexes);
+  }
+
   private static FetchRequestData readFetchRequest(DataInputStream inputStream, short apiVersion) throws IOException {
     inputStream.readInt();
     inputStream.readInt();
@@ -707,6 +785,15 @@ public class Main {
     return new String(bytes, StandardCharsets.UTF_8);
   }
 
+  private static void skipCompactNullableString(DataInputStream inputStream) throws IOException {
+    int encodedLength = readUnsignedVarInt(inputStream);
+    if (encodedLength == 0) {
+      return;
+    }
+
+    inputStream.skipNBytes(encodedLength - 1L);
+  }
+
   private static int readCompactArrayLength(DataInputStream inputStream) throws IOException {
     int encodedLength = readUnsignedVarInt(inputStream);
     if (encodedLength <= 0) {
@@ -714,6 +801,15 @@ public class Main {
     }
 
     return encodedLength - 1;
+  }
+
+  private static void skipCompactNullableBytes(DataInputStream inputStream) throws IOException {
+    int encodedLength = readUnsignedVarInt(inputStream);
+    if (encodedLength == 0) {
+      return;
+    }
+
+    inputStream.skipNBytes(encodedLength - 1L);
   }
 
   private static void skipNullableCursor(DataInputStream inputStream) throws IOException {
@@ -950,9 +1046,12 @@ public class Main {
       short apiVersion,
       int correlationId,
       List<String> topicNames,
+      List<ProduceTopicRequest> produceTopics,
       int fetchSessionId,
       List<FetchTopicRequest> fetchTopics
   ) {}
+
+  private record ProduceTopicRequest(String topicName, List<Integer> partitionIndexes) {}
 
   private record FetchRequestData(int sessionId, List<FetchTopicRequest> topics) {}
 

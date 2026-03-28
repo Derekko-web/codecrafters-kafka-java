@@ -1,3 +1,4 @@
+import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -7,7 +8,6 @@ import java.net.Socket;
 public class Main {
   private static final int PORT = 9092;
   private static final int RESPONSE_SIZE = 0;
-  private static final int CORRELATION_ID = 7;
 
   public static void main(String[] args) {
     try (ServerSocket serverSocket = new ServerSocket()) {
@@ -18,7 +18,8 @@ public class Main {
 
       while (true) {
         try (Socket clientSocket = serverSocket.accept()) {
-          writeResponse(clientSocket);
+          int correlationId = readCorrelationId(clientSocket);
+          writeResponse(clientSocket, correlationId);
         }
       }
     } catch (IOException e) {
@@ -26,10 +27,18 @@ public class Main {
     }
   }
 
-  private static void writeResponse(Socket clientSocket) throws IOException {
+  private static int readCorrelationId(Socket clientSocket) throws IOException {
+    DataInputStream inputStream = new DataInputStream(clientSocket.getInputStream());
+    inputStream.readInt();
+    inputStream.readShort();
+    inputStream.readShort();
+    return inputStream.readInt();
+  }
+
+  private static void writeResponse(Socket clientSocket, int correlationId) throws IOException {
     DataOutputStream outputStream = new DataOutputStream(clientSocket.getOutputStream());
     outputStream.writeInt(RESPONSE_SIZE);
-    outputStream.writeInt(CORRELATION_ID);
+    outputStream.writeInt(correlationId);
     outputStream.flush();
   }
 }
